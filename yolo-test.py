@@ -9,10 +9,14 @@ from PIL import Image
 import torch.optim as optim
 import os
 
+from utils import ImgTools,calculate_iou
+import numpy as np
+
 json_path = "datasets/annotations/instances_val2017.json"
 with open(json_path,'r') as f:
     coco_data = json.load(f)
 
+# 该数据集有5000张图片，36781个检测目标 标注信息：'area': 702.1057499999998, 'iscrowd': 0, 'image_id': 289343, 'bbox': [473.07, 395.93, 38.65, 28.67], 'category_id': 18, 'id': 1768
 images = coco_data['images']
 annotations = coco_data['annotations']
 categories = coco_data['categories']
@@ -72,31 +76,81 @@ class SimpleYOLOv1(nn.Module):
         out = torch.sigmoid(out)
         return out
 
-def calculate_iou(boxes_pred, boxes_labels):
-    # 官方数据集的boxes坐标是[x_min, y_min, width, height]即左上角的 x 坐标、左上角的 y 坐标、矩形的宽度、矩形的高度
-    # 之前已经用dataset统一标准化为x_cell，y_cell，w_norm,h_norm，预测框的坐标也一样，
-    # 现在我设定函数接受的预测和目标的坐标是[cx，cy，w，h] 即基于全图的中心点的坐标和矩形的宽、高
-    # 转换为全图坐标 [x_min, y_min, x_max, y_max]（左上角和右下角坐标），方便计算交并比。
-    box1_x1 = boxes_pred[...,0] - boxes_pred[...,2]/2
-    box1_y1 = boxes_pred[...,1] - boxes_pred[...,3]/2
-    box1_x2 = boxes_pred[...,0] + boxes_pred[...,2]/2
-    box1_y2 = boxes_pred[...,1] + boxes_pred[...,3]/2
+    def local2world(self, pred_bboxes):
+        """
+        将预测值的网格内坐标转换成整图坐标（归一化）
+        :param pred_bboxes:
+        :return:
+        """
+        grid_coord = torch.arange(0, self.S, device=pred_bboxes.device).repeat(self.S, 1)
+        bboxes = pred_bboxes.clone()
+        bboxes[..., 0] += grid_coord
+        bboxes[..., 1] += grid_coord.T
+        bboxes[..., :2] /= self.S
 
-    box2_x1 = boxes_labels[...,0] - boxes_labels[...,2]/2
-    box2_y1 = boxes_labels[...,1] - boxes_labels[...,3]/2
-    box2_x2 = boxes_labels[...,0] + boxes_labels[...,2]/2
-    box2_y2 = boxes_labels[...,1] + boxes_labels[...,3]/2
+        return bboxes
 
-    inter_x1 = torch.max(box1_x1, box2_x1)
-    inter_y1 = torch.max(box1_y1, box2_y1)
-    inter_x2 = torch.min(box1_x2,box2_x2)
-    inter_y2 = torch.min(box1_y2,box2_y2)
+    @staticmethod
+    def select_box(boxes):
+        c = torch.cat([boxes[..., 4].unsqueeze(-1), boxes[..., 9].unsqueeze(-1)], dim=-1)
+        select_idx = torch.argmax(c, dim=-1).unsqueeze(-1)
+        boxes = boxes[..., :4] * (1 - select_idx) + boxes[..., 5: 9] * select_idx
+        return boxes
 
-    intersection = (inter_x2 - inter_x1).clamp(0) * (inter_y2 - inter_y1).clamp(0)
-    box1_area = (box1_x2 - box1_x1) * (box1_y2 - box1_y1)
-    box2_area = (box2_x2 - box2_x1) * (box2_y2 - box2_y1)
+    def nms_method(self, bboxes):
+        """
+        通过非极大值抑制法筛选标注框
+        :param bboxes: 形状是 n * 5  格式是cx,cy,w_norm,h_norm,c 整图坐标（归一化）和置信度
+        :return: 最终筛选留下的标注框 整图坐标（归一化）
+        """
+        # 接受tensor格式的bboxes
+        sort_indices = torch.argsort(bboxes[:,4])[::-1]
+        sorted_bboxes = bboxes[sort_indices]
+        final_box = []
+        bboxes = list(torch.unbind(bboxes, dim = 0))
 
-    return intersection/ (box1_area + box2_area - intersection + 1e-6)
+
+        while len(bboxes) > 0:
+            best_box = bboxes.pop(0)
+            new_boxes = []
+            for i in bboxes:
+                iou = calculate_iou(best_box[:,4],i[:,4])
+                if iou < 0.6:
+                    new_boxes.append(i)
+            bboxes = new_boxes
+            final_box.append(best_box)
+
+
+
+
+        for i in range(1,len(bboxes)):
+            iou = calculate_iou(bboxes[0], bboxes[i])
+            ious.append(iou)
+            choice = ious > 0.6
+            bboxes.pop(choice)
+        final_box.append(bboxes[0])
+        bboxes.pop(0)
+
+
+
+
+
+
+
+
+        final_box = []
+        for i in bboxes:
+
+
+        box_1,box_2 = , bboxes[...,5:9]
+        cond_1 = box_1[...,4] < 0.2
+        box_1[cond_1] = 0
+
+
+
+
+
+
 
 class YoLoLoss(nn.Module):
     def __init__(self, S=7, B=2, C=80):
@@ -110,28 +164,35 @@ class YoLoLoss(nn.Module):
     def forward(self, predictions,target):
         # predictions:(N,S,S,B*5+C)
         # target:(N,S,S,5+C) 每个网格只包含一个真实框的信息
-        # 1.坐标损失 仅对含有目标的网格的框进行计算，中心点均方差+高、宽开根号的均方差
+        # 1.坐标定位损失 仅对含有目标的网格的框进行计算，中心点均方差+高、宽开根号的均方差
 
-        # 坐标转换 将[x_cell, y_cell] 转换为全图归一化中心点 [cx, cy]
         # 先计算每个区域生成的2个预测框与真实框的交并比
-        iou_b1 = calculate_iou(predictions[..., 0:4], target[...,0:4])
-        iou_b2 = calculate_iou(predictions[..., 5:9], target[...,0:4])
-        ious = torch.cat([iou_b1.unsqueeze(0), iou_b2.unsqueeze(0)],dim = 0)
-        iou_max, best_box = torch.max(ious,dim=0)
-        exists_box = target[...,4:5] # 1表示有目标 0表示无目标
-        # 挑选出最佳预测框 [x,y,w,h]
-        choice_box =(1-best_box) * predictions[...,0:4] + best_box * predictions[...,5:9]
-        # 将标签[xmin,ymin,w,h]转换为统一格式
-        target_box= exists_box * torch.tensor([target[...,0] + target[...,2]/2, target[...,1] + target[...,3]/2 , target[2], target[3]])
-        choice_box[...,2:4] = torch.sqrt(choice_box[...,2:4])
-        target_box[...,2:4] = torch.sqrt(target_box[...,2:4])
-        loss_xy = torch.mean((choice_box[...,0:2] - target_box[...,0:2]) ** 2)
-        loss_wh = torch.mean((choice_box[...,2:4] - target_box[...,2:4]) ** 2)
+        iou_b1 = calculate_iou(predictions[...,0:4], target[...,0:4]) # iou_b1 [8,7,7,4]
+        iou_b2 = calculate_iou(predictions[...,5:9], target[...,0:4]) # iou_b1 [8,7,7,4]
+        ious = torch.cat([iou_b1.unsqueeze(0), iou_b2.unsqueeze(0)],dim = 0) # ious [2,8,7,7]
+        iou_max, best_box = torch.max(ious,dim=0) # iou_max,best_box [8,7,7] 逐元素对比的最大值、最大值索引
+
+        exists_box = target[...,4:5] # 1表示有目标 0表示无目标 [8,7,7,1]
+
+        # n = ious[0, ...] >= ious[1, ...]
+        # m = ious[0, ...] < ious[1, ...]
+        # mask = torch.cat([n.unsqueeze(-1).repeat(1,1,1,5), m.unsqueeze(-1).repeat(1,1,1,5)],dim=-1)
+        # t = predictions[...,0:10][mask].reshape(8,7,7,5)
+
+
+        # 挑选出最佳预测框 [x_cell,y_cell,w_norm,h_norm]
+        choice_box = (1 - best_box).unsqueeze(-1) * predictions[..., 0:4] + best_box.unsqueeze(-1) * predictions[..., 5:9]
+
+        target_boxes = exists_box * target[...,0:4]
+        pred_boxes = exists_box * choice_box
+
+        loss_xy = torch.mean((pred_boxes[...,0:2] - target_boxes[...,0:2]) ** 2)
+        loss_wh = torch.mean((torch.sqrt(pred_boxes[...,2:4].clamp(min = 1e-6)) - torch.sqrt(target_boxes[...,2:4].clamp(min = 1e-6))) ** 2)
         loss_1 = self.lambda_coord * (loss_xy + loss_wh)
 
         # 2. 目标置信度损失
         # 有目标置信度损失
-        obj_mask = target[...,4] == 1
+        obj_mask = target[..., 4] == 1
         pre_conf = (1-best_box) * predictions[...,4] + best_box * predictions[...,9]
         loss_obj = torch.mean( (pre_conf[obj_mask] - 1.0) **2 )
         # 无目标损失
@@ -140,7 +201,9 @@ class YoLoLoss(nn.Module):
         loss_2 = loss_obj + self.lambda_noobj * loss_noobj
 
         # 3.分类损失
-        loss_class = torch.mean((exists_box * predictions[...,10:] - exists_box * target[...,5:]) **2)
+        pre_class = predictions[...,10:]
+        tar_class = target[...,5:]
+        loss_class = torch.mean((pre_class[obj_mask] - tar_class[obj_mask]) **2)
         total_loss = loss_1 + loss_2 + loss_class
         return total_loss
 
@@ -225,6 +288,9 @@ class COCOYoLoDataset(Dataset):
         return image, target
 
 
+
+
+
 # ================= 3. 训练循环 =================
 if __name__ == '__main__':
     # 配置路径 (请根据你的实际路径修改)
@@ -248,6 +314,7 @@ if __name__ == '__main__':
             targets = targets.to(device)
 
             predictions = model(images)
+
             loss = criterion(predictions, targets)
 
             optimizer.zero_grad()
@@ -259,8 +326,42 @@ if __name__ == '__main__':
         avg_loss = total_loss / len(dataloader)
         print(f"Epoch [{epoch + 1}/10] | Average Loss: {avg_loss:.4f}")
 
+        # debug
+        boxes = model.select_box(predictions[..., :10])
+        boxes = model.local2world(boxes)[0, ...]
+        ImgTools.draw_bbox(((images[0].cpu().permute(1, 2, 0) * 255).to(torch.int).to(torch.int8).numpy()),
+                           boxes.reshape(-1, 4).detach().cpu().numpy())
+
+        ########################
 
 
 
 
+
+
+
+
+        # # 首先要进行坐标转换 pre和tar坐标都是x_cell,y_cell,w_norm,h_norm,需要将其转化为全图归一化坐标[cx,cy,w,h]
+        # x = torch.arange(self.S)
+        # y = torch.arange(self.S)
+        # grid_x, grid_y = torch.meshgrid(x,y,indexing='ij')
+        # grid_x = grid_x.repeat(predictions.size(0),1,1).unsqueeze(3)
+        # grid_y = grid_y.repeat(predictions.size(0),1,1).unsqueeze(3)
+        #
+        # # 先将预测框坐标还原为全图归一化坐标
+        # pred_box1 = torch.zeros_like(predictions[..., 0:4])
+        # pred_box1[..., 0] = (predictions[..., 0] + grid_x) / self.S
+        # pred_box1[..., 1] = (predictions[..., 1] + grid_y) / self.S
+        # pred_box1[..., 2:4] = predictions[..., 2:4]
+        #
+        # pred_box2 = torch.zeros_like(predictions[..., 5:9])
+        # pred_box2[..., 5] = (predictions[..., 5] + grid_x) / self.S
+        # pred_box2[..., 6] = (predictions[..., 6] + grid_y) / self.S
+        # pred_box2[..., 7:9] = predictions[..., 7:9]
+        #
+        # # 将目标框的坐标还原为全图归一化坐标
+        # target_box = torch.zeros_like(target[..., 0:4])
+        # target_box[..., 0] = (target[..., 0] + grid_x) / self.S
+        # target_box[..., 1] = (target[..., 1] + grid_y) / self.S
+        # target_box[..., 2:4] = target[..., 2:4]
 
